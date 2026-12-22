@@ -23,4 +23,4 @@ COPY backend/ ./
 COPY --from=web /web/dist ./web
 ENV QMAIL_WEB_DIR=/app/web QMAIL_AUTO_CREATE_SCHEMA=0
 EXPOSE 8000
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
