@@ -1,6 +1,11 @@
 __pycache__/
+*.log
+*.blocks/
 *.pyc
 .env
 *.db
-*.log
-.DS_Store
+*.db-wal
+*.db-shm
+.pytest_cache/
+.venv/
+venv/
