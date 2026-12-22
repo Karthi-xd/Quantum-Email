@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { useEmailStore, getFilteredEmails } from '../store/emailStore';
 import { useToastStore } from '../store/toastStore';
 import { NAV_ITEMS } from '../types';
-import { emailService } from '../services/emailService';
+import * as mail from '../services/emailService';
 import type { Email, Account } from '../types';
 import './EmailList.css';
 
@@ -24,11 +24,13 @@ export function EmailList() {
     setEmails,
     refreshing,
     setRefreshing,
+    preferences,
   } = useEmailStore();
 
   const [showDropdown, setShowDropdown] = useState(false);
   const [accountSearch, setAccountSearch] = useState('');
   const syncingRef = useRef(false);
+  const lastUnreadRef = useRef(0);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const activeAccountRef = useRef(activeAccount);
   const currentEmails = emails[activeCategory] || [];
@@ -45,33 +47,28 @@ export function EmailList() {
     if (!acc || syncingRef.current) return;
     syncingRef.current = true;
     setRefreshing(true);
-
-    const [inboxResult, sentResult] = await Promise.all([
-      emailService.fetchEmails(acc),
-      emailService.fetchSentEmails(acc),
-    ]);
-
-    if (inboxResult.authError || sentResult.authError) {
+    try {
+      const { inbox, sent, requests } = await mail.fetchMail(acc.email);
+      if (activeAccountRef.current?.email === acc.email) {
+        setEmails({ inbox, sent, requests, all: [...inbox, ...sent, ...requests].sort((a, b) => b.time.localeCompare(a.time)) });
+        const prefs = useEmailStore.getState().preferences;
+        const unread = inbox.filter((e) => !e.read).length;
+        if (prefs.notifications && 'Notification' in window && Notification.permission === 'granted' && unread > lastUnreadRef.current && inbox[0]) {
+          try { new Notification('New Q-Mail message', { body: `${inbox[0].from}: ${inbox[0].subject}`, silent: !prefs.soundEffects }); } catch { /* ignore */ }
+        }
+        lastUnreadRef.current = unread;
+      }
+    } catch (e) {
+      if (e instanceof mail.AuthError) {
+        logout();
+        addToast({ type: 'warning', message: 'Your session expired — please log in again.' });
+      } else {
+        addToast({ type: 'error', message: e instanceof Error ? e.message : 'Could not load mail' });
+      }
+    } finally {
       syncingRef.current = false;
       setRefreshing(false);
-      logout();
-      addToast({ type: 'warning', message: 'Your session expired — please log in again.' });
-      return;
     }
-
-    const inboxEmails = [...(inboxResult.emails || [])];
-    const sentEmails = sentResult.emails || [];
-
-    emailService.fetchImapEmails(acc);
-
-    setEmails({
-      inbox: inboxEmails,
-      all: [...inboxEmails, ...sentEmails],
-      sent: sentEmails,
-      spam: [],
-    });
-    syncingRef.current = false;
-    setRefreshing(false);
   }, [setEmails, setRefreshing, logout, addToast]);
 
   useEffect(() => {
@@ -293,7 +290,7 @@ export function EmailList() {
               <div className="dropdown-footer">
                 <span className="footer-status">
                   <span className="pulse-dot sm" />
-                  256-qubit encrypted
+                  ML-KEM-768 encrypted
                 </span>
               </div>
             </div>
@@ -318,7 +315,7 @@ export function EmailList() {
               <div className="efrom">{e.from}</div>
               <div className="emid">
                 <span className="esubj">{e.subject}</span>
-                <span className="eprev"> — {e.preview}</span>
+                {preferences.previewPane && <span className="eprev"> — {e.preview}</span>}
               </div>
               {e.attachment && <span className="attachment-indicator" aria-label="Has attachment">📎</span>}
             </div>

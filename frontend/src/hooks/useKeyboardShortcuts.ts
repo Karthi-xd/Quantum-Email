@@ -1,6 +1,7 @@
 import { useEffect, useCallback, useRef } from 'react';
 import { useEmailStore } from '../store/emailStore';
 import { toast } from '../store/toastStore';
+import * as mail from '../services/emailService';
 
 export function useKeyboardShortcuts() {
   const {
@@ -86,7 +87,7 @@ export function useKeyboardShortcuts() {
         return;
       }
 
-      if (isInput) return;
+      if (isInput || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const currentEmails = emails[activeCategory] || [];
       const currentIndex = selectedEmail
@@ -141,13 +142,12 @@ export function useKeyboardShortcuts() {
         case 'd':
           e.preventDefault();
           if (selectedEmail) {
-            deleteEmail(selectedEmail.id);
-            toast.info('Email moved to quantum void', {
-              label: 'Undo',
-              onClick: () => {
-                toast.success('Email restored');
-              },
-            });
+            const me = useEmailStore.getState().activeAccount?.email;
+            if (me) {
+              mail.deleteEmail(me, selectedEmail.id)
+                .then(() => { deleteEmail(selectedEmail.id); toast.info('Email deleted'); })
+                .catch(() => toast.error('Could not delete the email'));
+            }
           }
           break;
 
@@ -178,7 +178,7 @@ export function useKeyboardShortcuts() {
     const handleGShortcuts = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
       const isInput = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA';
-      if (isInput) return;
+      if (isInput || e.ctrlKey || e.metaKey || e.altKey) return;
 
       if (!pendingGRef.current) {
         if (e.key.toLowerCase() === 'g') {

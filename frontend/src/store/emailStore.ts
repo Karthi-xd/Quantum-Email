@@ -1,8 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import type { Email, Account, Page } from '../types';
-
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+import * as mail from '../services/emailService';
 
 interface EmailStore {
   page: Page;
@@ -134,6 +133,8 @@ export const useEmailStore = create<EmailStore>()(
       },
 
       markAsRead: (emailId) => {
+        const me = get().activeAccount?.email;
+        if (me) void mail.markRead(me, emailId);
         set((state) => {
           const next: Record<string, Email[]> = {};
           for (const k in state.emails) {
@@ -184,37 +185,14 @@ export const useEmailStore = create<EmailStore>()(
         })),
 
       updatePassword: async (currentPassword, newPassword) => {
-        const state = get();
-        if (!state.activeAccount) return { success: false, error: 'No active account' };
+        const me = get().activeAccount?.email;
+        if (!me) return { success: false, error: 'No active account' };
         try {
-          const res = await fetch(`${API_BASE}/change-password`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${state.activeAccount.token || ''}`,
-            },
-            body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            return { success: false, error: data.detail || 'Could not change password' };
-          }
-        } catch {
-          return { success: false, error: 'Unable to reach the Q-Mail server' };
+          await mail.changePassword(me, currentPassword, newPassword);
+          return { success: true };
+        } catch (e) {
+          return { success: false, error: e instanceof Error ? e.message : 'Could not change password' };
         }
-
-        const updatedAccount = {
-          ...state.activeAccount,
-          password: newPassword,
-          smtpPassword: state.activeAccount.smtpPassword === state.activeAccount.password
-            ? newPassword
-            : state.activeAccount.smtpPassword,
-        };
-        const updatedAccounts = state.accounts.map(a =>
-          a.id === updatedAccount.id ? updatedAccount : a
-        );
-        set({ activeAccount: updatedAccount, accounts: updatedAccounts });
-        return { success: true };
       },
 
       updateAccount: (updatedAccount) => {
@@ -252,19 +230,15 @@ export const useEmailStore = create<EmailStore>()(
 
       removeAccount: (accountId) => {
         const state = get();
+        const gone = state.accounts.find((a) => a.id === accountId);
+        if (gone) mail.logout(gone.email);
         const remaining = state.accounts.filter((a) => a.id !== accountId);
-        let newActive = state.activeAccount;
-        if (state.activeAccount?.id === accountId) {
-          newActive = remaining.length > 0 ? remaining[0] : null;
-        }
-        set({
-          accounts: remaining,
-          activeAccount: newActive,
-        });
+        const active = state.activeAccount?.id === accountId ? remaining[0] ?? null : state.activeAccount;
+        set({ accounts: remaining, activeAccount: active, emails: {}, selectedEmail: null, page: active ? state.page : 'login' });
       },
 
       switchAccount: (account) => {
-        set({ activeAccount: account });
+        set({ activeAccount: account, emails: {}, selectedEmail: null });
       },
 
       setActiveAccount: (account) => set({ activeAccount: account }),
@@ -292,18 +266,13 @@ export const useEmailStore = create<EmailStore>()(
       setRefreshing: (refreshing) => set({ refreshing }),
 
       logout: () => {
-        const token = get().activeAccount?.token;
-        if (token) {
-          fetch(`${API_BASE}/logout`, {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${token}` },
-          }).catch(() => {
-            // best-effort: token will simply expire server-side if this fails
-          });
-        }
+        get().accounts.forEach((a) => mail.logout(a.email));
         set({
+          accounts: [],
+          activeAccount: null,
           page: 'landing',
           activeCategory: 'inbox',
+          emails: {},
           selectedEmail: null,
           composing: false,
           showAccounts: false,
@@ -322,25 +291,14 @@ export const useEmailStore = create<EmailStore>()(
     }),
     {
       name: 'qmail-storage',
-      partialize: (state) => {
-        // Never write passwords to localStorage in plain text — strip them
-        // before persisting. They're kept in memory only and have to be
-        // re-entered after a page reload.
-        const stripSecrets = (acc: typeof state.activeAccount) => {
-          if (!acc) return acc;
-          const rest = { ...acc };
-          delete rest.password;
-          delete rest.smtpPassword;
-          return rest;
-        };
-        return {
-          accounts: state.accounts.map(stripSecrets),
-          activeAccount: stripSecrets(state.activeAccount),
-          emails: state.emails,
-          preferences: state.preferences,
-          security: state.security,
-        };
+      version: 2,
+      // drop accounts, tokens and mail that older versions left behind
+      migrate: (saved) => {
+        const { preferences, security } = saved as EmailStore;
+        return { preferences, security } as EmailStore;
       },
+      // Accounts, keys and mail are never written to disk.
+      partialize: (state) => ({ preferences: state.preferences, security: state.security }) as EmailStore,
     }
   )
 );
