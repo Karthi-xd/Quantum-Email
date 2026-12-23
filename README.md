@@ -21,9 +21,15 @@ Decentralised:
 
 - **Delivery**: the sender's browser encrypts once per recipient and delivers the
   ciphertext directly to every server on the recipient's signed server list.
-- **Storage**: public keys, server lists and encrypted message/attachment chunks
-  live in IPFS (Kubo + IPFS Cluster, replication factor 3). Every block the
-  browser downloads is verified against its CID before parsing or decrypting.
+- **Storage**: all server-side state lives in IPFS as content-addressed,
+  AES-256-GCM encrypted JSON documents and ciphertext blocks: account
+  documents, access-session documents, mailbox indexes, contacts/blocks,
+  prekeys, server lists, public key bundles and message/attachment chunks.
+  There is no SQL database (no Neon/PostgreSQL/SQLite runtime path). The only
+  mutable state is a tiny root pointer (`root CID`) kept in Redis and a local
+  JSON fallback (optionally recoverable via `QMAIL_ROOT_CID` or IPFS Cluster /
+  Kubo IPNS). Every block the browser downloads is verified against its CID
+  before parsing or decrypting.
 - **Backup servers**: a user can sign a versioned server list (ML-DSA) containing
   backup servers and provision an encrypted copy of their vault there. Each
   server gets a separate login key derived for its host name; the password,
@@ -42,6 +48,13 @@ Not decentralised / trust still required:
   sizes, and who sends mail to whom. Backup servers see the same metadata for
   the mail they replicate. IPFS pinning nodes also see block sizes and access
   patterns. Message contents, subjects and attachments remain encrypted.
+- **Document-store key**: account/mailbox/metadata documents are encrypted with
+  a key derived from `QMAIL_SERVER_SECRET`, so the operator can decrypt their
+  own server's metadata (needed to route, paginate and enforce quotas). Login
+  credentials/vaults inside account documents are additionally sealed with a
+  key derived from the client's login secret, so that part is not readable from
+  the server secret alone. This is not full server independence: you still
+  trust the server you use and its Redis/IPFS availability.
 - **IPFS copies held by others cannot be erased.** Deleting a message drops this
   server's references and unpins/GCs blocks once the reference count reaches
   zero, but any other node or recipient that copied a block can keep it.
@@ -61,14 +74,14 @@ Not decentralised / trust still required:
 | Path | Contents |
 |---|---|
 | `backend/app/main.py` | FastAPI API: accounts, recovery, delivery, mail, sync, prekeys, proxy, registry proofs |
-| `backend/app/{db,ipfs,limits,pow,proxy,registry,backup}.py` | DB (SQLAlchemy async), IPFS (Kubo/Cluster/Pinata, mock only in tests), Redis limiter, PoW, SSRF-safe proxy, registry proof, encrypted backup |
-| `backend/alembic/` | Alembic initial schema (`0001_initial`) |
+| `backend/app/store.py` | IPFS-backed encrypted document store: accounts, sessions, mailbox indexes, blocks/prekeys, refcounts, root pointer recovery |
+| `backend/app/{ipfs,limits,pow,proxy,registry,backup}.py` | IPFS client (Kubo/Cluster/Pinata, multi-node failover, mock only in tests), Redis limiter, PoW, SSRF-safe proxy, registry proof, encrypted pointer/pin backup |
 | `frontend/src/crypto/{qmail,cid,pow}.ts` | Browser PQC envelope, vault/recovery, key bundle/server list/prekeys, CID verification, PoW |
 | `frontend/src/services/{emailService,registry}.ts` | End-to-end mail client and viem registry client |
 | `contracts/` | `QMailRegistry.sol` and Foundry tests |
 | `e2e/two-servers.mjs` | Real-process E2E acceptance test |
 | `scripts/` | `backup.sh`, `restore.sh`, `reproducible-build.sh`, `release-hash.mjs` |
-| `Dockerfile`, `docker-compose.yml` | PostgreSQL + Redis + Kubo + IPFS Cluster + backend |
+| `Dockerfile`, `docker-compose.yml` | Redis + three Kubo nodes + three IPFS Cluster peers + backend (no database) |
 | `.github/workflows/ci.yml` | Backend tests, frontend lint/test/audit/build, two-server E2E |
 
 ## Configuration
@@ -78,15 +91,14 @@ are git-ignored. There are four example environment files:
 
 | File | Used by | Purpose |
 |---|---|---|
-| `.env.example` (root) | `docker compose up --build` | Compose-wide settings interpolated by `docker-compose.yml`: database/cluster secrets, server secret, domain, and the Vite build args baked into the frontend image |
-| `backend/.env.example` | Local single-machine backend | SQLite fallback, localhost Kubo, `QMAIL_ENV=development`; documents every backend variable read in code (with defaults and production-required markers). Copy to `backend/.env` |
-| `backend/.env.docker.example` | Backend inside the Compose network | Production-mode settings using Compose host names (`postgres`, `redis`, `kubo0..2`, `cluster0`) |
+| `.env.example` (root) | `docker compose up --build` | Compose-wide settings interpolated by `docker-compose.yml`: cluster/server secrets, domain, optional root-pointer recovery and the Vite build args baked into the frontend image |
+| `backend/.env.example` | Local single-machine backend | Tiny local pointer/state fallback, localhost Kubo, `QMAIL_ENV=development`; documents every backend variable read in code (with defaults and production-required markers). Copy to `backend/.env` |
+| `backend/.env.docker.example` | Backend inside the Compose network | Production-mode settings using Compose host names (`redis`, `kubo0..2`, `cluster0`) |
 | `frontend/.env.example` | Vite dev server / local builds | `VITE_*` settings (dev backend host, Sepolia registry, IPFS gateways); copy to `frontend/.env` for local development |
 
-The root file uses `POSTGRES_PASSWORD` and `CLUSTER_SECRET` without the `QMAIL_`
-prefix because those values configure the official `postgres` and
-`ipfs-cluster` container images directly; `docker-compose.yml` interpolates
-them into the backend's `QMAIL_DATABASE_URL` and `QMAIL_CLUSTER_SECRET`.
+The root file uses `CLUSTER_SECRET` without the `QMAIL_` prefix because that
+value configures the official `ipfs-cluster` containers directly;
+`docker-compose.yml` interpolates it into the backend's `QMAIL_CLUSTER_SECRET`.
 Settings consumed only by the backend keep the `QMAIL_` prefix.
 
 ## Run one server locally
@@ -95,10 +107,10 @@ Prerequisites: Python 3.11+, Node 22+, and an IPFS provider (Kubo daemon or
 Pinata JWT; the old local-disk provider was removed — `local` now raises an
 error). `mock` exists only for automated tests/E2E.
 
-Local setup uses `backend/.env.example` (127.0.0.1 host names, SQLite fallback,
-`QMAIL_ENV=development`). The Docker stack has a separate
+Local setup uses `backend/.env.example` (127.0.0.1 host names, tiny local
+pointer fallback, `QMAIL_ENV=development`). The Docker stack has a separate
 `backend/.env.docker.example` and root `.env.example` with Compose host names
-(`postgres`, `redis`, `kubo0..2`, `cluster0`) and `QMAIL_ENV=production`.
+(`redis`, `kubo0..2`, `cluster0`) and `QMAIL_ENV=production`.
 
 ```powershell
 cd frontend
@@ -109,7 +121,7 @@ cd ..\backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item .env.example .env
-# .env.example already points at localhost Kubo/:5001 and SQLite; adjust if needed.
+# .env.example already points at localhost Kubo/:5001; adjust if needed.
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --env-file .env --port 8000
 ```
 
@@ -125,14 +137,14 @@ For a second local server use another port (for example 8001) with its own
 
 ### Full stack with Docker Compose
 
-Copy the root `.env.example` to `.env` and replace `POSTGRES_PASSWORD`,
-`QMAIL_SERVER_SECRET` and `CLUSTER_SECRET` with long random values (the
-Compose file requires them). Then `docker compose up --build` starts PostgreSQL,
-Redis, three Kubo nodes (`kubo0..2`), three IPFS Cluster peers (`cluster0..2`)
-and the backend (which runs `alembic upgrade head` and serves the built
-frontend). Production mode (`QMAIL_ENV=production`) refuses missing or default
-server/database/cluster secrets; `QMAIL_ENV=development` is the explicit local
-mode. The Docker Compose stack was not executed in the authoring environment
+Copy the root `.env.example` to `.env` and replace `QMAIL_SERVER_SECRET`
+and `CLUSTER_SECRET` with long random values (the Compose file requires
+them). Then `docker compose up --build` starts Redis, three Kubo nodes
+(`kubo0..2`), three IPFS Cluster peers (`cluster0..2`) and the backend (which
+serves the built frontend). There is no PostgreSQL service or migration step.
+Production mode (`QMAIL_ENV=production`) refuses missing or default
+server/cluster secrets; `QMAIL_ENV=development` is the explicit local mode.
+The Docker Compose stack was not executed in the authoring environment
 (Docker not installed there).
 
 Web3/IPFS frontend settings are Docker build arguments in `Dockerfile` and
@@ -146,8 +158,18 @@ environment.
 
 - Provider `kubo` is the default and requires Kubo. `QMAIL_KUBO_API` accepts a
   comma-separated list; Compose lists all three Kubo APIs so reads fail over if
-  one node is down. If `QMAIL_CLUSTER_API` is set, pins are requested with
-  replication factor `QMAIL_IPFS_REPLICAS=3` across the three Cluster peers.
+  one node is down, and uploads are pinned on all listed nodes. `QMAIL_PINATA_JWT`
+  may likewise hold comma-separated tokens. If `QMAIL_CLUSTER_API` is set, pins
+  are requested with replication factor `QMAIL_IPFS_REPLICAS=3` across the three
+  Cluster peers.
+- Backend state (root index, account/session docs, mailbox indexes and blob
+  metadata) is stored as encrypted `QMD1`/`QMC1` IPFS documents verified by CID
+  on read. Hot documents are cached in memory; writes pin new CIDs and switch
+  the root pointer before unpinning old documents. The root pointer lives in
+  Redis plus a small local JSON state file. For recovery if both are lost, set
+  `QMAIL_ROOT_CID` to a known root CID (from a backup) and/or use a Kubo IPNS
+  key (`QMAIL_IPNS_KEY`, resolved via `QMAIL_IPNS_NAME`). Redis is not a
+  data store; it holds one pointer string and the rate limiter state.
 - Uploaded blocks are ciphertext or signed public documents only. `/api/blobs`
   requires either proof-of-work bound to the uploaded bytes or a short-lived
   HMAC-signed ticket issued to a logged-in user.
@@ -253,6 +275,17 @@ the E2E test's local JSON-RPC stub.
 
 ## Encryption, keys and privacy
 
+- **Storage model / backend state**: there is no SQL database. `IPFSStore`
+  persists encrypted account docs (public keys, salt, sealed login hash/vault,
+  recovery vault, mailbox index, contacts, blocks, prekeys, session list),
+  access-session docs and a root metadata doc (name index, block refcounts,
+  blob-upload accounting, revoked sessions, recovery challenges) to IPFS.
+  Mutable root pointer is the only non-IPFS state; it chooses the current root
+  document CID. Access tokens are `<session_cid>.<secret>`; only the hash of
+  `<secret>` is stored in the session document. Raw login secrets are never
+  stored, and login verification/decryption happens with an auth-derived key.
+  The document encryption key itself is derived from `QMAIL_SERVER_SECRET`, so
+  IPFS observers cannot read docs but the server operator can.
 - **Key bundle**: browser-built, self-signed JSON (`v, kem, dsa, name, server,
   kyber_public_key, dilithium_public_key, sig`) stored verbatim in IPFS. Login
   verifies its signature against the returned DSA key and its CID.
@@ -299,10 +332,13 @@ the E2E test's local JSON-RPC stub.
 ## Encrypted backups
 
 `backend/app/backup.py` creates a `QMBK1` file: scrypt-derived key +
-AES-256-GCM over JSON containing a database dump (SQLite file in tests, or
-`pg_dump --format=custom` for PostgreSQL) and the IPFS pin manifest. Restore
-decrypts, runs `pg_restore --clean --if-exists` (or restores the SQLite file)
-and re-pins/adds recorded CIDs.
+AES-256-GCM over JSON containing the local root-pointer state and the IPFS pin
+manifest (for `mock`, the block bytes themselves; for `kubo`/Cluster/Pinata,
+the pinned CIDs). Restore decrypts, atomically rewrites the pointer state file
+and re-pins/adds recorded CID blocks. It does not touch any database because
+there is none. For Kubernetes/Docker deployments also snapshot the local
+pointer state file (if used), and keep `QMAIL_ROOT_CID` and/or IPNS published
+so a lost pointer can be recovered from a backup or IPNS history.
 
 ```sh
 export QMAIL_BACKUP_PASSPHRASE='a long random passphrase'   # keep offline
@@ -311,11 +347,10 @@ sh scripts/restore.sh /secure/backups/qmail-2026-01-01.qmb
 ```
 
 Schedule `backup.sh` with cron/systemd. `POST /api/admin/backup` intentionally
-returns 404: backups run out-of-band. Tested end-to-end with SQLite + mock IPFS
-in `backend/tests/test_security_backup.py`; PostgreSQL `pg_dump`/`pg_restore`
-and real IPFS re-pinning were not executed locally. If every IPFS copy of a
-block is lost, the pin manifest can re-add it only from a node that still has
-it.
+returns 404: backups run out-of-band. Tested end-to-end with persistent mock
+IPFS in `backend/tests/test_security_backup.py`; real Kubo/Cluster/Pinata
+re-pinning was not executed locally. If every IPFS copy of a block is lost,
+the pin manifest can re-add it only from a node that still has it.
 
 ## Reproducible build and release hash
 
@@ -372,7 +407,7 @@ fixed**; **Not fixable**.
 | 1. Pin `cryptography`, `kyber-py`, `dilithium-py`, deps | Fixed | `backend/requirements.txt` fully pinned |
 | 1. Delete legacy modules/tests (`federation.py`, `pqc.py`, `keystore.py`, `sessions.py`, `demo.py`) | Fixed | removed; no references; tests pass |
 | 1. Protocol tests, pytest pythonpath, npm audit, CI | Fixed | 18 backend + 17 frontend tests; `npm audit` 0 vulnerabilities; `backend/pytest.ini`; `.github/workflows/ci.yml` |
-| 2. PostgreSQL async SQLAlchemy + Alembic + Redis limiter + Compose | Fixed — not run here | `backend/app/db.py`, `alembic/versions/0001_initial.py`, `limits.py`, `docker-compose.yml`; backend tests use SQLite/in-memory; Docker/PostgreSQL/Redis not available locally |
+| 2. Database-free IPFS document store (no Neon/PostgreSQL/SQLAlchemy/Alembic), Redis rate limiter/pointer, Compose | Fixed — mock IPFS/Redis not exercised live | `backend/app/store.py`, `ipfs.py`, `limits.py`, `main.py`, `docker-compose.yml`; backend tests 34 passed locally; Docker/Kubo/Redis not available locally |
 | 3. Stable fake `/api/salt`, rate-limited registration (name enumeration documented) | Fixed | `test_accounts_login_logout_and_salt_hiding`; README limitations |
 | 3. PoW bound to recipient/envelope/expiry, single-use | Fixed | `test_pow_requests_blocks_and_quotas`; frontend PoW tests; E2E |
 | 3. Per-sender/IP limits, block list, Requests folder + quota, `/api/sent` limits | Fixed | `test_pow_requests_blocks_and_quotas`, `test_cursor_pagination_read_delete_sync_and_unpin` |
@@ -390,7 +425,7 @@ fixed**; **Not fixable**.
 | 7. Reproducible build + published release hash | Fixed locally / release not published | `scripts/reproducible-build.sh`, `scripts/release-hash.mjs`; current tree hash `f167b753…835429` |
 | 8. Cursor pagination replaces 200 cap; encrypted chunked attachments; Reply All; working preferences | Fixed | backend pagination + chunk tests; compose/attachments UI; Reply All uses recipients; preferences wired in `App.tsx`/`EmailList`/`Compose`/`EmailDetail` |
 | 9. Remove "tamper-proof" overclaim; accurate decentralisation/limits UI | Fixed | README and Security modal text |
-| 9. Automated encrypted PostgreSQL + IPFS pin backup with tested restore | Fixed — SQLite/mock tested; Postgres not run here | `test_encrypted_backup_and_restore`, `scripts/backup.sh`, `scripts/restore.sh` |
+| 9. Automated encrypted IPFS document-store pointer + pin backup with tested restore | Fixed — mock IPFS tested; Kubo/Pinata re-pinning not run here | `test_encrypted_backup_and_restore`, `scripts/backup.sh`, `scripts/restore.sh` |
 | 9. Larger messages via encrypted chunking with clear limits | Fixed | 256 chunks; UI limits from `/api/info`; tests and E2E attachment |
 | 9. First contact during outage via signed on-chain server list + E2E | Fixed (mock chain RPC/gateway) | E2E step "first-contact during B outage delivered via signed on-chain server list to C" |
 | 9. Warning before enabling backup server; external email clear error | Fixed | Security modal metadata acknowledgement; `send`/`parseAddress` rejects non-Q-Mail addresses |
@@ -399,7 +434,7 @@ fixed**; **Not fixable**.
 ### Commands run locally
 
 ```text
-backend:  .venv\Scripts\python.exe -m pytest -q   -> 18 passed
+backend:  python -m pytest -q                       -> 34 passed
 frontend: npm run lint                            -> clean
 frontend: npm test                                -> 2 files, 17 passed
 frontend: npm run build                           -> success (tsc + vite)
@@ -408,7 +443,7 @@ e2e:      node e2e/two-servers.mjs                -> 9 PASS
 hash:     node scripts/release-hash.mjs frontend/dist -> f167b753…835429
 ```
 
-Not run locally: `docker compose up`, PostgreSQL/Redis integration, IPFS
-Kubo/Cluster replication, `forge test`/Sepolia deployment, shell scripts
-(`sh` unavailable on Windows; equivalent commands were exercised via the
-backend tests and Node hash script). CI wires these where runners support them.
+Not run locally: `docker compose up`, Redis integration, IPFS Kubo/Cluster
+replication, `forge test`/Sepolia deployment, shell scripts (`sh` unavailable
+on Windows; equivalent commands were exercised via the backend tests and Node
+hash script). CI wires these where runners support them.
