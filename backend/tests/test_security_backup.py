@@ -113,8 +113,11 @@ def test_encrypted_backup_and_restore(tmp_path):
                                 settings=restore_settings, client=restored_client)
     assert out["database"] == "restored"
     assert cid in restored_client._mock
-    # Restored database has the account and mailbox row.
-    import sqlite3
-    with sqlite3.connect(db2) as con:
-        assert con.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 1
-        assert con.execute("SELECT COUNT(*) FROM mailbox").fetchone()[0] == 1
+    # Restored store has the account and mailbox row accessible by CID.
+    with TestClient(create_app(restore_settings)) as c2:
+        login = c2.post("/api/login", json={"name": "alice", "auth": key})
+        assert login.status_code == 200, login.text
+        token2 = login.json()["token"]
+        rows = c2.get("/api/mail?folder=requests",
+                      headers={"Authorization": f"Bearer {token2}"}).json()["items"]
+        assert len(rows) == 1 and rows[0]["cid"] == cid

@@ -89,10 +89,14 @@ def upload_with_pow(c, raw: bytes, expires=None):
 
 
 # ------------------------------------------------------------------ item 1 --
-def test_requirements_include_sqlalchemy_asyncio_and_server_starts(tmp_path):
+def test_requirements_include_crypto_and_ipfs_no_database_and_server_starts(tmp_path):
     lines = [line.strip() for line in (BACKEND / "requirements.txt").read_text().splitlines()]
-    assert "SQLAlchemy[asyncio]==2.1.10" in lines
-    assert "asyncpg==0.32.0" in lines
+    for required in ("fastapi==", "uvicorn[standard]==", "httpx==", "pydantic==",
+                     "cryptography==", "dilithium-py==", "redis=="):
+        assert any(line.startswith(required) for line in lines), required
+    lowered = "\n".join(lines).lower()
+    for removed in ("sqlalchemy", "asyncpg", "aiosqlite", "alembic"):
+        assert removed not in lowered
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -306,7 +310,6 @@ def test_blob_gc_keeps_referenced_chunks(tmp_path):
 def production_settings(**kw):
     base = dict(
         db_path="qmail.db",
-        database_url="postgresql+asyncpg://qmail:A-long-random-db-pass-9f3k@postgres:5432/qmail",
         environment="production",
         server_secret="S" * 48,
         cluster_secret="C" * 48,
@@ -323,10 +326,6 @@ def test_production_refuses_missing_or_default_secrets(tmp_path):
         {"server_secret": ""},
         {"server_secret": "dev-insecure-secret-change-me"},
         {"server_secret": "too-short"},
-        {"database_url": ""},
-        {"database_url": "sqlite+aiosqlite:///qmail.db"},
-        {"database_url": "postgresql+asyncpg://qmail:qmail@postgres:5432/qmail"},
-        {"database_url": "postgresql+asyncpg://qmail:@postgres:5432/qmail"},
         {"cluster_secret": ""},
         {"cluster_secret": "0" * 64},
         {"cluster_secret": "short"},
@@ -344,7 +343,6 @@ def test_load_settings_production_validation(monkeypatch):
     # Missing QMAIL_ENV defaults to production and refuses default secrets.
     monkeypatch.delenv("QMAIL_ENV", raising=False)
     monkeypatch.delenv("QMAIL_SERVER_SECRET", raising=False)
-    monkeypatch.delenv("QMAIL_DATABASE_URL", raising=False)
     monkeypatch.delenv("QMAIL_CLUSTER_SECRET", raising=False)
     monkeypatch.delenv("CLUSTER_SECRET", raising=False)
     with pytest.raises(ConfigError):
@@ -354,13 +352,10 @@ def test_load_settings_production_validation(monkeypatch):
     assert load_settings().environment == "development"
     monkeypatch.setenv("QMAIL_ENV", "production")
     monkeypatch.setenv("QMAIL_SERVER_SECRET", "dev-insecure-secret-change-me")
-    monkeypatch.setenv("QMAIL_DATABASE_URL", "postgresql+asyncpg://qmail:qmail@postgres:5432/qmail")
     monkeypatch.setenv("QMAIL_CLUSTER_SECRET", "0" * 64)
     with pytest.raises(ConfigError):
         load_settings()
     monkeypatch.setenv("QMAIL_SERVER_SECRET", "S" * 48)
-    monkeypatch.setenv("QMAIL_DATABASE_URL",
-                       "postgresql+asyncpg://qmail:A-long-random-db-pass-9f3k@postgres:5432/qmail")
     monkeypatch.setenv("QMAIL_CLUSTER_SECRET", "C" * 48)
     assert load_settings().environment == "production"
 
@@ -408,7 +403,8 @@ def test_compose_runs_three_kubo_and_three_cluster_peers_with_pinned_images():
     backend = services["backend"]
     assert backend["environment"]["QMAIL_ENV"] == "production"
     assert len(backend["environment"]["QMAIL_KUBO_API"].split(",")) == 3
-    for secret_var in ("POSTGRES_PASSWORD", "QMAIL_SERVER_SECRET", "CLUSTER_SECRET"):
+    assert "postgres" not in services
+    for secret_var in ("QMAIL_SERVER_SECRET", "CLUSTER_SECRET"):
         assert f"${{{secret_var}:?" in compose_text
     assert "QMAIL_CLUSTER_SECRET" in backend["environment"]
 
@@ -417,11 +413,11 @@ def test_split_local_and_docker_env_examples():
     local = (BACKEND / ".env.example").read_text()
     docker = (BACKEND / ".env.docker.example").read_text()
     assert "QMAIL_ENV=development" in local
-    assert "postgres:5432" not in local
+    assert "QMAIL_DATABASE_URL" not in local
     assert "kubo:5001" not in local
     assert "http://127.0.0.1:5001" in local
     assert "QMAIL_ENV=production" in docker
-    assert "postgres:5432" in docker
+    assert "QMAIL_DATABASE_URL" not in docker
     assert "kubo0:5001" in docker
 
 
