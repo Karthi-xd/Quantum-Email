@@ -1,18 +1,4 @@
 services:
-  postgres:
-    image: postgres:16.4-alpine
-    environment:
-      POSTGRES_USER: qmail
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: qmail
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U qmail"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
   redis:
     image: redis:7.2-alpine
     command: ["redis-server", "--appendonly", "yes"]
@@ -143,8 +129,6 @@ services:
         VITE_SEPOLIA_RPC_URL: ${VITE_SEPOLIA_RPC_URL:-https://ethereum-sepolia-rpc.publicnode.com}
         VITE_IPFS_GATEWAYS: ${VITE_IPFS_GATEWAYS:-https://ipfs.io/ipfs,https://dweb.link/ipfs}
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
       kubo0:
@@ -162,10 +146,12 @@ services:
     environment:
       QMAIL_ENV: production
       QMAIL_DOMAIN: ${QMAIL_DOMAIN:-localhost:8000}
-      QMAIL_DATABASE_URL: postgresql+asyncpg://qmail:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/qmail
       QMAIL_REDIS_URL: redis://redis:6379/0
       QMAIL_SERVER_SECRET: ${QMAIL_SERVER_SECRET:?Set QMAIL_SERVER_SECRET in .env}
       QMAIL_CLUSTER_SECRET: ${CLUSTER_SECRET:?Set CLUSTER_SECRET in .env}
+      QMAIL_ROOT_CID: ${QMAIL_ROOT_CID:-}
+      QMAIL_IPNS_KEY: ${QMAIL_IPNS_KEY:-}
+      QMAIL_IPNS_NAME: ${QMAIL_IPNS_NAME:-}
       QMAIL_IPFS_PROVIDER: kubo
       QMAIL_KUBO_API: http://kubo0:5001,http://kubo1:5001,http://kubo2:5001
       QMAIL_CLUSTER_API: http://cluster0:9094
@@ -173,12 +159,10 @@ services:
       QMAIL_REGISTRY_CONTRACT: ${QMAIL_REGISTRY_CONTRACT:-}
       QMAIL_REGISTRY_SIGNER_KEY: ${QMAIL_REGISTRY_SIGNER_KEY:-}
       QMAIL_REGISTRY_CHAIN_ID: ${QMAIL_REGISTRY_CHAIN_ID:-11155111}
-      QMAIL_AUTO_CREATE_SCHEMA: "0"
     ports:
       - "8000:8000"
 
 volumes:
-  pgdata:
   redisdata:
   ipfsdata0:
   ipfsdata1:

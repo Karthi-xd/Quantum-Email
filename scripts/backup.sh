@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
-# Encrypted PostgreSQL + IPFS pin manifest backup. Schedule with cron/systemd timer.
+# Encrypted IPFS document-store pointer + IPFS pin manifest backup.
+# Schedule with cron/systemd timer.
 # Usage: scripts/backup.sh /secure/backups/qmail-$(date +%F).qmb
-# Reads QMAIL_BACKUP_PASSPHRASE, QMAIL_DATABASE_URL, QMAIL_IPFS_PROVIDER, QMAIL_KUBO_API,
+# Reads QMAIL_BACKUP_PASSPHRASE, QMAIL_DB_PATH, QMAIL_IPFS_PROVIDER, QMAIL_KUBO_API,
 # QMAIL_CLUSTER_API, QMAIL_PINATA_JWT from the environment or backend/.env.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

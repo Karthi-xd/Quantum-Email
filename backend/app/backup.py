@@ -1,11 +1,16 @@
-"""Encrypted, restorable backups for PostgreSQL (or SQLite in tests) and IPFS pins.
+"""Encrypted, restorable backups for the IPFS document store and IPFS pins.
 
 Usage (script): python -m app.backup create --out backup.qmb --passphrase-file key.txt
                  python -m app.backup restore --in backup.qmb --passphrase-file key.txt
 
+The database is gone; the only local state is the small pointer document
+(``name -> document CIDs`` plus the metadata CID) that Redis also mirrors.
+The backup contains that pointer plus a manifest of pinned IPFS blocks.  The
+payload is encrypted with AES-256-GCM using a scrypt key derived from the
+passphrase.  Keep the passphrase somewhere other than the backup.
+
 Format: b"QMBK1" + salt(16) + nonce(12) + AES-256-GCM ciphertext of a JSON
-document {"database": base64, "pins": manifest}.  The key is derived from the
-passphrase with scrypt.  Keep the passphrase somewhere other than the backup.
+document {"state": base64, "pins": manifest}.
 """
 from __future__ import annotations
 
@@ -13,7 +18,6 @@ import argparse
 import base64
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -47,46 +51,61 @@ def decrypt_backup(blob: bytes, passphrase: str) -> dict:
     return json.loads(raw)
 
 
-def dump_database(database_url: str = "", db_path: str = "") -> bytes:
-    if database_url.startswith("postgresql"):
-        url = database_url.replace("postgresql+asyncpg://", "postgresql://")
-        p = subprocess.run(["pg_dump", "--no-owner", "--format=custom", url],
-                           check=True, capture_output=True)
-        return p.stdout
+def dump_pointer(db_path: str = "") -> bytes:
+    if not db_path:
+        raise ValueError("db_path required")
     path = Path(db_path)
     if not path.exists():
         raise FileNotFoundError(path)
     return path.read_bytes()
 
 
-def restore_database(data: bytes, database_url: str = "", db_path: str = "") -> None:
-    if database_url.startswith("postgresql"):
-        url = database_url.replace("postgresql+asyncpg://", "postgresql://")
-        subprocess.run(["pg_restore", "--clean", "--if-exists", "--no-owner", "--dbname", url],
-                       input=data, check=True)
-        return
+def restore_pointer(data: bytes, db_path: str = "") -> None:
     if not db_path:
-        raise ValueError("db_path or database_url required")
-    Path(db_path).write_bytes(data)
+        raise ValueError("db_path required")
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.restore.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+# Backwards-compatible names for callers that used the old DB backup API.
+def dump_database(db_path: str = "") -> bytes:
+    return dump_pointer(db_path)
+
+
+def restore_database(data: bytes, db_path: str = "") -> None:
+    restore_pointer(data, db_path)
 
 
 def export_pin_manifest(client: ipfs.IPFSClient) -> dict:
     if client.s.ipfs_provider == "mock":
         return {"cids": sorted(client._mock), "mock": {
             cid: base64.b64encode(data).decode() for cid, data in client._mock.items()}}
-    cids: list[str] = []
+    cids: set[str] = set()
     if client.s.cluster_api:
         import httpx
-        r = httpx.get(f"{client.s.cluster_api.rstrip('/')}/pins", timeout=client.s.ipfs_timeout)
-        r.raise_for_status()
-        cids = sorted({p.get("cid", p.get("pin", {}).get("cid")) for p in r.json()} - {None})
-    elif client.s.ipfs_provider == "kubo":
+        try:
+            r = httpx.get(f"{client.s.cluster_api.rstrip('/')}/pins", timeout=client.s.ipfs_timeout)
+            r.raise_for_status()
+            for p in r.json():
+                c = p.get("cid", p.get("pin", {}).get("cid"))
+                if c:
+                    cids.add(str(c))
+        except Exception:
+            pass
+    if client.s.ipfs_provider == "kubo":
         import httpx
-        r = httpx.post(f"{client.s.kubo_api}/api/v0/pin/ls", params={"type": "recursive"},
-                       timeout=client.s.ipfs_timeout)
-        r.raise_for_status()
-        cids = sorted(r.json().get("Keys", {}).keys())
-    return {"cids": cids}
+        for api in client.kubo_apis or [client.s.kubo_api.rstrip("/")]:
+            try:
+                r = httpx.post(f"{api}/api/v0/pin/ls", params={"type": "recursive"},
+                               timeout=client.s.ipfs_timeout)
+                r.raise_for_status()
+                cids.update(r.json().get("Keys", {}).keys())
+            except Exception:
+                pass
+    return {"cids": sorted(cids)}
 
 
 def restore_pin_manifest(client: ipfs.IPFSClient, manifest: dict) -> list[str]:
@@ -106,16 +125,15 @@ def restore_pin_manifest(client: ipfs.IPFSClient, manifest: dict) -> list[str]:
     return restored
 
 
-def create_backup(out_path: str, passphrase: str, database_url: str = "",
-                  db_path: str = "", settings=None, client: ipfs.IPFSClient | None = None) -> dict:
+def create_backup(out_path: str, passphrase: str, db_path: str = "",
+                  settings=None, client: ipfs.IPFSClient | None = None) -> dict:
     settings = settings or load_settings()
-    settings = type(settings)(**{**settings.__dict__, "db_path": db_path or settings.db_path,
-                                 "database_url": database_url or settings.database_url})
+    state_path = db_path or settings.db_path
     if client is None:
         ipfs.configure(settings)
         client = ipfs._client
     payload = {
-        "database": base64.b64encode(dump_database(database_url, db_path or settings.db_path)).decode(),
+        "state": base64.b64encode(dump_pointer(state_path)).decode(),
         "pins": export_pin_manifest(client),
     }
     blob = encrypt_backup(payload, passphrase)
@@ -123,16 +141,16 @@ def create_backup(out_path: str, passphrase: str, database_url: str = "",
     return {"out": out_path, "bytes": len(blob), "pins": len(payload["pins"]["cids"])}
 
 
-def restore_backup(in_path: str, passphrase: str, database_url: str = "",
-                   db_path: str = "", settings=None, client: ipfs.IPFSClient | None = None) -> dict:
+def restore_backup(in_path: str, passphrase: str, db_path: str = "",
+                   settings=None, client: ipfs.IPFSClient | None = None) -> dict:
     settings = settings or load_settings()
-    settings = type(settings)(**{**settings.__dict__, "db_path": db_path or settings.db_path,
-                                 "database_url": database_url or settings.database_url})
+    state_path = db_path or settings.db_path
     if client is None:
         ipfs.configure(settings)
         client = ipfs._client
     payload = decrypt_backup(Path(in_path).read_bytes(), passphrase)
-    restore_database(base64.b64decode(payload["database"]), database_url, db_path or settings.db_path)
+    state = payload.get("state", payload.get("database", ""))
+    restore_pointer(base64.b64decode(state), state_path)
     restored = restore_pin_manifest(client, payload["pins"])
     return {"database": "restored", "pins_restored": len(restored)}
 
@@ -153,9 +171,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("provide --passphrase-file, --passphrase or QMAIL_BACKUP_PASSPHRASE")
     s = load_settings()
     if args.command == "create":
-        print(json.dumps(create_backup(args.out, passphrase, s.database_url, s.db_path, s)))
+        print(json.dumps(create_backup(args.out, passphrase, s.db_path, s)))
     else:
-        print(json.dumps(restore_backup(args.inp, passphrase, s.database_url, s.db_path, s)))
+        print(json.dumps(restore_backup(args.inp, passphrase, s.db_path, s)))
     return 0
 
 

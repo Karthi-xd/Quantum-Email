@@ -265,7 +265,6 @@ const env = {
   QMAIL_POW_DIFFICULTY: '4',
   QMAIL_SERVER_SECRET: 'browser-test-secret',
   QMAIL_WEB_DIR: path.join(ROOT, 'frontend', 'dist'),
-  QMAIL_AUTO_CREATE_SCHEMA: '1',
   QMAIL_PROXY_ALLOW_PRIVATE: '1',
 };
 const backend = spawn(PY, ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', String(port)], {

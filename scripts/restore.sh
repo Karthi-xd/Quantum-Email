@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
-# Restore an encrypted Q-Mail backup and re-pin/re-upload the IPFS blocks it records.
+# Restore an encrypted Q-Mail backup: restores the root-pointer state and
+# re-pins/re-uploads the IPFS blocks it records.
 # Usage: scripts/restore.sh /secure/backups/qmail-2026-01-01.qmb
-# Stop the backend first. Postgres restore uses pg_restore into QMAIL_DATABASE_URL.
+# Stop the backend first.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IN="${1:?usage: restore.sh BACKUP_FILE}"
