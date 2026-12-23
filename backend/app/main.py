@@ -1,8 +1,9 @@
 """Q-Mail server.
 
 It never sees plaintext or private keys: browsers generate the ML-KEM /
-ML-DSA keys, encrypt, sign, verify and decrypt.  The server stores public keys
-and ciphertext in IPFS and metadata in PostgreSQL (SQLite in tests).
+ML-DSA keys, encrypt, sign, verify and decrypt.  The server stores public keys,
+ciphertext and encrypted metadata documents on IPFS; CIDs are verified on
+every read.  There is no SQL database in the runtime path.
 """
 from __future__ import annotations
 
@@ -27,18 +28,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, delete, func, insert, or_, select, update
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 from . import backup, ipfs, pow, proxy, registry
 from .config import Settings, load_settings
-from .db import (
-    Database, blobs, block_refs, blocks, contacts, mail_parts, mailbox,
-    prekeys, recovery_challenges, sessions, used_pow, users,
-)
 from .ipfs import IPFSError
 from .limits import RateLimiter
+from .store import IPFSStore
 
 NAME = r"^[a-z0-9][a-z0-9._-]{0,31}$"
 ADDRESS = r"^[a-z0-9][a-z0-9._-]{0,31}@[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$"
@@ -179,7 +174,7 @@ class RearchiveIn(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     settings.validate()
-    db = Database(settings.db_path, settings.database_url, settings.auto_create_schema)
+    store = IPFSStore(settings)
     ipfs.configure(settings)
     limiter = RateLimiter(settings.redis_url)
 
@@ -187,30 +182,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Unpin and forget old unreferenced uploads (periodic GC)."""
         now = time.time() if now is None else now
         cutoff = datetime.fromtimestamp(now - settings.blob_ttl, tz=timezone.utc).isoformat()
-        async with db.connect() as c:
-            rows = (await c.execute(select(blobs.c.cid).where(
-                blobs.c.created_at < cutoff))).all()
-        candidates = [r[0] for r in rows]
-        removed: list[str] = []
-        for cid in candidates:
-            async with db.begin() as c:
-                ref = (await c.execute(select(block_refs.c.refs).where(
-                    block_refs.c.cid == cid))).first()
-                if ref and int(ref[0]) > 0:
-                    continue
-                res = await c.execute(delete(blobs).where(blobs.c.cid == cid))
-                if res.rowcount:
-                    removed.append(cid)
-            if cid in removed:
-                try:
-                    await asyncio.to_thread(ipfs.unpin_blob, cid)
-                except IPFSError:
-                    pass
-        return len(removed)
+        return await store.cleanup_old_blobs(cutoff)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        await db.ensure_ready()
+        await store.ensure_ready()
         stop = asyncio.Event()
 
         async def gc_loop():
@@ -237,18 +213,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
-            await db.dispose()
+            await store.close()
+            await limiter.close()
 
     app = FastAPI(title="Q-Mail server", docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
     app.state.cleanup_blobs = cleanup_old_blobs
+    app.state.store = store
 
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET", "POST", "DELETE"],
                        allow_headers=["Authorization", "Content-Type"])
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        await db.ensure_ready()
+        await store.ensure_ready()
         length = request.headers.get("content-length")
         if request.method == "POST" and (length is None or not length.isdigit() or int(length) > 500_000):
             return JSONResponse({"detail": "Request too large"}, status_code=413,
@@ -308,10 +286,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     sender_key_cache: dict[str, tuple[float, bytes]] = {}
 
-    async def sender_dsa_key(sender: str, c: AsyncConnection) -> bytes | None:
+    async def sender_dsa_key(sender: str) -> bytes | None:
         user_part, host = sender.split("@", 1)
         if host == settings.domain.lower():
-            u = await get_user(c, user_part)
+            u = await store.get_user(user_part)
             return bytes(u["dsa_pub"]) if (u and u["dsa_pub"]) else None
         now = time.time()
         cached = sender_key_cache.get(sender)
@@ -340,14 +318,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return keys.dilithium
 
     async def verify_sender_proof(sender: str, to: str, env_dict: dict, expires: int,
-                                  signature: str | None, c: AsyncConnection) -> bool:
+                                  signature: str | None) -> bool:
         if not signature:
             return False
         try:
             sig = base64.b64decode(signature, validate=True)
             if len(sig) != 3309:
                 return False
-            dsa = await sender_dsa_key(sender, c)
+            dsa = await sender_dsa_key(sender)
             if not dsa:
                 return False
             msg = pow.delivery_message(to, sender, env_dict, expires)
@@ -355,24 +333,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             return False
 
-    token_hash = lambda t: hashlib.sha256(t.encode()).digest()
-
-    async def new_session(c: AsyncConnection, name: str) -> str:
-        token = secrets.token_urlsafe(32)
-        await c.execute(delete(sessions).where(sessions.c.expires < time.time()))
-        await c.execute(insert(sessions).values(token_hash=token_hash(token), name=name,
-                                                expires=time.time() + settings.session_ttl))
-        return token
-
     async def current(authorization: str | None = Header(None)) -> str:
         if authorization and authorization.startswith("Bearer "):
-            async with db.connect() as c:
-                r = await c.execute(select(sessions.c.name).where(
-                    and_(sessions.c.token_hash == token_hash(authorization[7:]),
-                         sessions.c.expires > time.time())))
-                row = r.first()
-            if row:
-                return row[0]
+            name = await store.session_name(authorization[7:])
+            if name:
+                return name
         raise HTTPException(401, "Session expired - please log in again")
 
     async def optional_current(authorization: str | None = Header(None)) -> str | None:
@@ -381,56 +346,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except HTTPException:
             return None
 
-    async def get_user(c: AsyncConnection, name: str):
-        r = await c.execute(select(users).where(users.c.name == name))
-        return r.mappings().first()
+    async def get_user(name: str):
+        return await store.get_user(name)
 
     def fake_salt(name: str) -> bytes:
         return hmac.new(settings.server_secret.encode(), name.encode(), hashlib.sha256).digest()[:16]
-
-    async def server_dsa_keys(c: AsyncConnection) -> tuple[bytes, bytes]:
-        pub = await db.get_meta(c, "server_dsa_pub")
-        priv = await db.get_meta(c, "server_dsa_priv")
-        if pub and priv:
-            return base64.b64decode(pub), base64.b64decode(priv)
-        kp = ML_DSA_65.keygen()
-        await db.set_meta(c, "server_dsa_pub", base64.b64encode(kp[0]).decode())
-        await db.set_meta(c, "server_dsa_priv", base64.b64encode(kp[1]).decode())
-        return kp[0], kp[1]
 
     async def fetch_raw_cid(cid: str) -> bytes:
         try:
             return await asyncio.to_thread(ipfs.fetch_blob_verified, cid)
         except IPFSError as e:
             raise HTTPException(502, f"Could not fetch content from IPFS: {e}")
-
-    async def drop_unpinned(cids: list[str]) -> None:
-        for cid in set(cids):
-            async with db.begin() as c:
-                r = await c.execute(select(block_refs.c.refs).where(block_refs.c.cid == cid))
-                row = r.first()
-                if row and int(row[0]) > 0:
-                    continue
-            try:
-                await asyncio.to_thread(ipfs.unpin_blob, cid)
-            except IPFSError:
-                pass
-
-    async def dec_refs_and_collect(c: AsyncConnection, cids: list[str]) -> list[str]:
-        to_unpin = []
-        for cid in cids:
-            refs = await db.dec_ref(c, cid, 1)
-            if refs == 0:
-                to_unpin.append(cid)
-        return to_unpin
-
-    async def delete_mailbox_row(c: AsyncConnection, row) -> list[str]:
-        r = await c.execute(select(mail_parts.c.cid).where(mail_parts.c.mailbox_id == row["id"]))
-        parts = [x[0] for x in r.all()]
-        await c.execute(delete(mail_parts).where(mail_parts.c.mailbox_id == row["id"]))
-        await c.execute(update(mailbox).where(mailbox.c.id == row["id"]).values(
-            deleted=1, updated_at=time.time()))
-        return await dec_refs_and_collect(c, [row["cid"], *parts])
 
     # ------------------------------------------------------------- info ------
     @app.get("/api/info")
@@ -458,9 +384,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, "Invalid vault")
         kem = unb64(body.kem_pub, ipfs.KEM_PUB_LEN)
         dsa = unb64(body.dsa_pub, ipfs.DSA_PUB_LEN)
-        async with db.connect() as c:
-            if await get_user(c, body.name):
-                raise HTTPException(409, "That name is taken on this server")
+        if await get_user(body.name):
+            raise HTTPException(409, "That name is taken on this server")
         if body.key_bundle:
             raw = unb64(body.key_bundle, max_size=ipfs.MAX_SINGLE_BLOCK)
             try:
@@ -479,58 +404,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except IPFSError as e:
                 raise HTTPException(502, f"Could not publish keys to IPFS: {e}")
         try:
-            async with db.begin() as c:
-                if await get_user(c, body.name):
-                    raise HTTPException(409, "That name is taken on this server")
-                await c.execute(insert(users).values(
-                    name=body.name, salt=salt, auth_hash=hashlib.sha256(auth).digest(),
-                    key_cid=cid, vault=vault, recovery_vault=recovery_vault,
-                    dsa_pub=dsa, kem_pub=kem, created_at=now_iso(),
-                    server_list_version=0))
-                await db.inc_ref(c, cid, 1)
-                token = await new_session(c, body.name)
+            token = await store.create_user(
+                body.name, salt=salt, auth=auth,
+                key_cid=cid, vault=vault, recovery_vault=recovery_vault,
+                dsa_pub=dsa, kem_pub=kem)
             return {"token": token, "cid": cid}
         except HTTPException:
             # Only discard a newly published bundle; never unpin a CID that an
             # existing account might still reference (identical keys => same CID).
-            async with db.connect() as c:
-                ref = (await c.execute(select(block_refs.c.refs).where(
-                    block_refs.c.cid == cid))).first()
-            if not ref:
-                try:
-                    await asyncio.to_thread(ipfs.unpin_blob, cid)
-                except Exception:
-                    pass
+            await store.unpin_if_unreferenced(cid)
             raise
-        except IntegrityError:
-            raise HTTPException(409, "That name is taken on this server")
+        except IPFSError as e:
+            await store.unpin_if_unreferenced(cid)
+            raise HTTPException(502, f"Could not publish account to IPFS: {e}")
 
     @app.get("/api/salt/{name}")
     async def salt(name: str, request: Request):
         await throttle(request, "salt", 60, 900)
         # Stable fake salt for unknown names: equal response and timing classes,
         # so /api/salt no longer reveals which accounts exist.
-        async with db.connect() as c:
-            u = await get_user(c, name)
+        u = await get_user(name)
         return {"salt": b64(u["salt"] if u else fake_salt(name))}
-
-    def check_password(u, auth: str) -> bool:
-        try:
-            raw = unb64(auth, 32)
-        except HTTPException:
-            return False
-        return bool(u) and hmac.compare_digest(u["auth_hash"], hashlib.sha256(raw).digest())
 
     @app.post("/api/login")
     async def login(body: LoginIn, request: Request):
         await throttle(request, "login", 30, 900)
         await throttle(request, "login-name", 10, 900,
                        f"{body.name}|{request.client.host if request.client else ''}")
-        async with db.begin() as c:
-            u = await get_user(c, body.name)
-            if not check_password(u, body.auth):
-                raise HTTPException(401, "Invalid address or password")
-            token = await new_session(c, body.name)
+        try:
+            auth = unb64(body.auth, 32)
+        except HTTPException:
+            auth = None
+        u = await store.authenticate(body.name, auth)
+        if not u:
+            raise HTTPException(401, "Invalid address or password")
+        token = await store.new_session(body.name)
         raw = await fetch_raw_cid(u["key_cid"])
         return {
             "token": token, "vault": b64(u["vault"]), "key_cid": u["key_cid"],
@@ -546,42 +454,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         salt = unb64(body.salt, 16)
         new_auth = unb64(body.new_auth, 32)
         vault = unb64(body.vault, max_size=30_000)
-        async with db.begin() as c:
-            u = await get_user(c, name)
-            if not check_password(u, body.auth):
-                raise HTTPException(400, "Current password is incorrect")
-            await c.execute(update(users).where(users.c.name == name).values(
-                salt=salt, auth_hash=hashlib.sha256(new_auth).digest(), vault=vault))
-            await c.execute(delete(sessions).where(sessions.c.name == name))
-            token = await new_session(c, name)
+        try:
+            old_auth = unb64(body.auth, 32)
+        except HTTPException:
+            old_auth = None
+        if not await store.authenticate(name, old_auth):
+            raise HTTPException(400, "Current password is incorrect")
+        try:
+            token = await store.change_password(
+                name, new_auth=new_auth, salt=salt, vault=vault)
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not update account on IPFS: {e}")
         return {"token": token}
 
     @app.post("/api/logout")
     async def logout(authorization: str | None = Header(None), _: str = Depends(current)):
-        async with db.begin() as c:
-            await c.execute(delete(sessions).where(
-                sessions.c.token_hash == token_hash(authorization[7:])))
+        if authorization and authorization.startswith("Bearer "):
+            await store.revoke_session(authorization[7:])
         return {"ok": True}
 
     # ---------------------------------------------------------- recovery -----
     @app.post("/api/recovery/start")
     async def recovery_start(body: RecoveryStartIn, request: Request):
         await throttle(request, "recovery-start", 10, 900)
-        async with db.begin() as c:
-            pub, priv = await server_dsa_keys(c)
-            challenge = secrets.token_bytes(32)
-            sig = ML_DSA_65.sign(priv, challenge, ctx=SERVER_CTX)
-            cid = secrets.token_urlsafe(24)
-            expires = time.time() + 300
-            u = await get_user(c, body.name)
-            recovery_vault = b64(u["recovery_vault"]) if (u and u["recovery_vault"]) else b64(os.urandom(256))
-            if u:
-                await c.execute(delete(recovery_challenges).where(
-                    or_(recovery_challenges.c.expires < time.time(),
-                        recovery_challenges.c.name == body.name)))
-                await c.execute(insert(recovery_challenges).values(
-                    id=cid, name=body.name, challenge=challenge, server_sig=sig,
-                    expires=expires, used=0))
+        pub, priv = await store.server_keys()
+        challenge = secrets.token_bytes(32)
+        sig = ML_DSA_65.sign(priv, challenge, ctx=SERVER_CTX)
+        cid = secrets.token_urlsafe(24)
+        expires = time.time() + 300
+        u = await get_user(body.name)
+        recovery_vault = b64(u["recovery_vault"]) if (u and u["recovery_vault"]) else b64(os.urandom(256))
+        if u:
+            await store.put_recovery_challenge(cid, body.name, challenge, sig, expires)
         return {
             "challenge_id": cid, "challenge": b64(challenge), "expires": expires,
             "server_sig": b64(sig), "server_pub": b64(pub),
@@ -597,26 +501,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         new_auth = unb64(body.new_auth, 32)
         salt = unb64(body.salt, 16)
         vault = unb64(body.vault, max_size=30_000)
-        async with db.begin() as c:
-            r = await c.execute(select(recovery_challenges).where(
-                recovery_challenges.c.id == body.challenge_id))
-            ch = r.mappings().first()
-            u = await get_user(c, body.name)
-            if not ch or not u or ch["name"] != body.name or ch["used"] or ch["expires"] < time.time():
-                raise HTTPException(400, "Recovery challenge invalid or expired")
-            if not u["dsa_pub"] or not ML_DSA_65.verify(u["dsa_pub"], ch["challenge"], sig, ctx=RECOVERY_CTX):
-                raise HTTPException(400, "Recovery signature is invalid")
-            await c.execute(update(recovery_challenges).where(
-                recovery_challenges.c.id == body.challenge_id).values(used=1))
-            vals: dict[str, Any] = {
-                "salt": salt, "auth_hash": hashlib.sha256(new_auth).digest(), "vault": vault}
-            if body.recovery_vault:
-                rv = unb64(body.recovery_vault, max_size=30_000)
-                if len(rv) >= 28:
-                    vals["recovery_vault"] = rv
-            await c.execute(update(users).where(users.c.name == body.name).values(**vals))
-            await c.execute(delete(sessions).where(sessions.c.name == body.name))
-            token = await new_session(c, body.name)
+        ch = await store.get_recovery_challenge(body.challenge_id)
+        u = await get_user(body.name)
+        if not ch or not u or ch["name"] != body.name or ch["used"] or ch["expires"] < time.time():
+            raise HTTPException(400, "Recovery challenge invalid or expired")
+        if not u["dsa_pub"] or not ML_DSA_65.verify(u["dsa_pub"], ch["challenge"], sig, ctx=RECOVERY_CTX):
+            raise HTTPException(400, "Recovery signature is invalid")
+        rv: bytes | None = None
+        if body.recovery_vault:
+            candidate = unb64(body.recovery_vault, max_size=30_000)
+            if len(candidate) >= 28:
+                rv = candidate
+        try:
+            token = await store.finish_recovery(
+                body.name, new_auth=new_auth,
+                salt=salt, vault=vault, recovery_vault=rv,
+                challenge_id=body.challenge_id)
+        except HTTPException:
+            raise
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not update account on IPFS: {e}")
         return {"token": token}
 
     # ------------------------------------------------------------- lookup ----
@@ -625,8 +529,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Account names are enumerable because senders need real public keys;
         # strict per-IP limits make bulk discovery impractical.
         await throttle(request, "lookup", settings.lookup_limit, settings.lookup_window)
-        async with db.connect() as c:
-            u = await get_user(c, name)
+        u = await get_user(name)
         if not u:
             raise HTTPException(404, "No such account on this server")
         raw = await fetch_raw_cid(u["key_cid"])
@@ -640,7 +543,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def proxy_keys(body: dict, request: Request, name: str = Depends(current)):
         await throttle(request, "proxy", 300, 900, name)
         address = str(body.get("address", "")).strip().lower()
-        import re
         if not re.fullmatch(ADDRESS, address):
             raise HTTPException(400, "Invalid address")
         user_part, host = address.split("@", 1)
@@ -661,7 +563,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return data
 
     def _proxy_target(body: dict) -> tuple[str, str, str]:
-        import re
         address = str(body.get("address", "")).strip().lower()
         if not re.fullmatch(ADDRESS, address):
             raise HTTPException(400, "Invalid address")
@@ -728,50 +629,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(413, f"Envelope too large (max {settings.max_envelope_bytes} bytes); use chunking")
         return d
 
-    async def store(owner: str, folder: str, env: Envelope, cleanup_on_dup: bool = True) -> int:
+    async def store_mail(owner: str, folder: str, env: Envelope,
+                         add_contacts: list[str] | None = None) -> int:
         d = validate_envelope(env)
         data = pow.canonical_envelope(d)
         chunks = list(dict.fromkeys([*(d.get("chunks") or []), *(d.get("blobs") or [])]))
         quota = {"inbox": settings.mailbox_quota, "requests": settings.requests_quota,
                  "sent": settings.sent_quota}[folder]
-        async with db.connect() as c:
-            if not await get_user(c, owner):
-                raise HTTPException(404, "No such account on this server")
-            existing = (await c.execute(select(mailbox.c.id).where(
-                and_(mailbox.c.owner == owner, mailbox.c.cid == ipfs.compute_cid_v0(data))))).first()
-            if existing:
-                return existing[0]
-            used = (await c.execute(select(func.coalesce(func.sum(mailbox.c.size), 0)).where(
-                and_(mailbox.c.owner == owner, mailbox.c.folder == folder,
-                     mailbox.c.deleted == 0)))).scalar_one()
-            if int(used) + len(data) > quota:
-                label = "Sent storage limit" if folder == "sent" else "That mailbox is full"
-                raise HTTPException(507, f"{label} ({quota} bytes)")
-            for cid in chunks:
-                br = (await c.execute(select(blobs.c.cid).where(blobs.c.cid == cid))).first()
-                if not br:
-                    raise HTTPException(400, "Unknown chunk CID - upload chunks first")
         try:
-            cid = await asyncio.to_thread(ipfs.upload_blob, data)
+            return await store.add_mail(owner, folder, data, chunks, quota,
+                                        add_contacts=add_contacts)
         except IPFSError as e:
-            raise HTTPException(502, f"Could not publish the message to IPFS: {e}")
-        ts = time.time()
-        try:
-            async with db.begin() as c:
-                res = await c.execute(insert(mailbox).values(
-                    owner=owner, folder=folder, cid=cid, size=len(data),
-                    is_read=int(folder == "sent"), deleted=0,
-                    created_at=now_iso(), updated_at=ts))
-                mid = int(res.inserted_primary_key[0]) if res.inserted_primary_key else 0
-                await db.inc_ref(c, cid, 1)
-                for part in chunks:
-                    await c.execute(insert(mail_parts).values(mailbox_id=mid, cid=part))
-                    await db.inc_ref(c, part, 1)
-                return mid
-        except IntegrityError:
-            # concurrent identical delivery
-            await drop_unpinned([cid])
-            raise HTTPException(409, "Duplicate message")
+            raise HTTPException(502, f"Could not publish message metadata to IPFS: {e}")
 
     @app.post("/api/blobs/ticket")
     async def blob_ticket(request: Request, name: str = Depends(current)):
@@ -816,39 +685,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cutoff = datetime.fromtimestamp(now - settings.upload_ip_window,
                                         tz=timezone.utc).isoformat()
         uk = uploader_key(ip)
-        existing = False
-        async with db.begin() as c:
-            await c.execute(delete(used_pow).where(used_pow.c.expires < now))
-            if use_pow:
-                try:
-                    await c.execute(insert(used_pow).values(
-                        digest=pow_digest, expires=body.pow.expires))
-                except IntegrityError:
-                    raise HTTPException(400, "Proof-of-work already used")
-            row = (await c.execute(select(blobs.c.cid).where(blobs.c.cid == cid))).first()
-            if row:
-                existing = True
-            else:
-                total = (await c.execute(select(
-                    func.coalesce(func.sum(blobs.c.size), 0)))).scalar_one()
-                if int(total) + len(data) > settings.max_total_blob_bytes:
-                    raise HTTPException(507, "Total blob storage limit reached")
-                ip_used = (await c.execute(select(func.coalesce(func.sum(blobs.c.size), 0)).where(
-                    and_(blobs.c.uploader_key == uk, blobs.c.created_at >= cutoff)))).scalar_one()
-                if int(ip_used) + len(data) > settings.max_upload_bytes_per_ip:
-                    raise HTTPException(413, "Upload byte limit exceeded for this IP")
+        try:
+            existing = await store.check_blob_upload(
+                cid, len(data), owner, uk, cutoff, settings.max_total_blob_bytes,
+                settings.max_upload_bytes_per_ip, use_pow, pow_digest,
+                body.pow.expires if body.pow else 0.0)
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not read upload metadata from IPFS: {e}")
         if existing:
             return {"cid": cid}
         try:
             await asyncio.to_thread(ipfs.upload_blob, data)
         except IPFSError as e:
             raise HTTPException(502, f"Could not publish chunk: {e}")
-        async with db.begin() as c:
-            existing_row = (await c.execute(select(blobs.c.cid).where(blobs.c.cid == cid))).first()
-            if not existing_row:
-                await c.execute(insert(blobs).values(
-                    cid=cid, size=len(data), owner=owner, uploader_key=uk,
-                    created_at=now_iso()))
+        try:
+            await store.record_blob(cid, len(data), owner, uk, now_iso())
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not record upload metadata on IPFS: {e}")
         return {"cid": cid}
 
     @app.get("/api/ipfs/{cid}")
@@ -865,20 +718,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/blobs/{cid}")
     async def delete_blob(cid: str, name: str = Depends(current)):
-        async with db.begin() as c:
-            row = (await c.execute(select(blobs).where(blobs.c.cid == cid))).mappings().first()
-            if not row:
-                raise HTTPException(404, "Blob not found")
-            if row["owner"] and row["owner"] != name:
-                raise HTTPException(404, "Blob not found")
-            ref = (await c.execute(select(block_refs.c.refs).where(block_refs.c.cid == cid))).first()
-            if ref and int(ref[0]) > 0:
-                raise HTTPException(409, "Blob is still referenced")
-            await c.execute(delete(blobs).where(blobs.c.cid == cid))
         try:
-            await asyncio.to_thread(ipfs.unpin_blob, cid)
-        except IPFSError:
-            pass
+            await store.delete_blob(cid, name)
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not delete blob metadata on IPFS: {e}")
         return {"ok": True}
 
     @app.post("/api/deliver")
@@ -909,39 +752,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await throttle(request, "deliver-ip", settings.deliver_ip_limit,
                        settings.deliver_ip_window)
         sender = body.sender.strip().lower()
-        async with db.connect() as c:
-            u = await get_user(c, body.to)
-            if not u:
-                await throttle(request, "deliver-lookup", settings.lookup_limit,
-                               settings.lookup_window)
-                raise HTTPException(404, "No such account on this server")
-            proven = await verify_sender_proof(sender, body.to, env_dict,
-                                               body.pow.expires, body.signature, c)
+        u = await get_user(body.to)
+        if not u:
+            await throttle(request, "deliver-lookup", settings.lookup_limit,
+                           settings.lookup_window)
+            raise HTTPException(404, "No such account on this server")
+        proven = await verify_sender_proof(sender, body.to, env_dict,
+                                           body.pow.expires, body.signature)
         if proven:
             await throttle(request, "deliver-sender", settings.deliver_sender_limit,
                            settings.deliver_sender_window, sender)
         await throttle(request, "deliver-to", settings.deliver_to_limit,
                        settings.deliver_to_window, body.to)
-        async with db.begin() as c:
-            u = await get_user(c, body.to)
-            if not u:
-                raise HTTPException(404, "No such account on this server")
-            await c.execute(delete(used_pow).where(used_pow.c.expires < time.time()))
-            try:
-                await c.execute(insert(used_pow).values(digest=digest,
-                                                        expires=body.pow.expires))
-            except IntegrityError:
-                raise HTTPException(400, "Proof-of-work already used")
-            known = False
-            if proven:
-                blocked = (await c.execute(select(blocks.c.sender).where(
-                    and_(blocks.c.owner == body.to, blocks.c.sender == sender)))).first()
-                if blocked:
-                    raise HTTPException(403, "Sender is blocked")
-                known = bool((await c.execute(select(contacts.c.address).where(
-                    and_(contacts.c.owner == body.to, contacts.c.address == sender)))).first())
+        try:
+            known = await store.deliver_precheck(
+                body.to, digest, body.pow.expires, proven, sender)
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not read delivery metadata from IPFS: {e}")
         folder = "inbox" if (proven and known) else "requests"
-        await store(body.to, folder, body.envelope)
+        await store_mail(body.to, folder, body.envelope)
         return {"ok": True, "folder": folder}
 
     @app.post("/api/sent")
@@ -949,21 +778,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await throttle(request, "sent", 120, 3600, name)
         await throttle(request, "sent-burst", 15, 60, name)
         recipients = []
-        import re
         for addr in body.recipients:
             a = addr.strip().lower()
             if not re.fullmatch(ADDRESS, a):
                 raise HTTPException(400, "Invalid recipient address")
             recipients.append(a)
-        await store(name, "sent", body.envelope)
-        if recipients:
-            async with db.begin() as c:
-                for a in recipients:
-                    exists = (await c.execute(select(contacts.c.address).where(
-                        and_(contacts.c.owner == name, contacts.c.address == a)))).first()
-                    if not exists:
-                        await c.execute(insert(contacts).values(
-                            owner=name, address=a, created_at=now_iso()))
+        await store_mail(name, "sent", body.envelope, add_contacts=recipients or None)
         return {"ok": True}
 
     @app.get("/api/mail")
@@ -971,69 +791,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    folder: str | None = Query(default=None),
                    limit: int = Query(default=50, ge=1, le=100),
                    before: int | None = Query(default=None)):
-        conds = [mailbox.c.owner == name, mailbox.c.deleted == 0]
-        if folder:
-            if folder not in ("inbox", "requests", "sent"):
-                raise HTTPException(400, "Unknown folder")
-            conds.append(mailbox.c.folder == folder)
-        if before is not None:
-            conds.append(mailbox.c.id < before)
-        async with db.connect() as c:
-            rows = (await c.execute(select(
-                mailbox.c.id, mailbox.c.folder, mailbox.c.cid, mailbox.c.is_read,
-                mailbox.c.created_at, mailbox.c.updated_at
-            ).where(and_(*conds)).order_by(mailbox.c.id.desc()).limit(limit + 1))).mappings().all()
-        items = [dict(r) for r in rows[:limit]]
-        next_cursor = str(items[-1]["id"]) if len(rows) > limit else None
+        if folder and folder not in ("inbox", "requests", "sent"):
+            raise HTTPException(400, "Unknown folder")
+        items, next_cursor = await store.list_mail(name, folder, before, limit)
         return {"items": items, "nextCursor": next_cursor}
-
-    async def own(c: AsyncConnection, mail_id: int, name: str, include_deleted: bool = False):
-        conds = [mailbox.c.id == mail_id, mailbox.c.owner == name]
-        if not include_deleted:
-            conds.append(mailbox.c.deleted == 0)
-        row = (await c.execute(select(mailbox).where(and_(*conds)))).mappings().first()
-        if not row:
-            raise HTTPException(404, "Message not found")
-        return row
 
     @app.get("/api/mail/{mail_id}")
     async def message(mail_id: int, name: str = Depends(current)):
-        async with db.connect() as c:
-            row = await own(c, mail_id, name)
+        row = await store.get_mail_row(name, mail_id)
         raw = await fetch_raw_cid(row["cid"])
         return {"cid": row["cid"], "raw": b64(raw),
                 "envelope": json.loads(raw)}
 
     @app.post("/api/mail/{mail_id}/read")
     async def read(mail_id: int, name: str = Depends(current)):
-        async with db.begin() as c:
-            await own(c, mail_id, name)
-            await c.execute(update(mailbox).where(mailbox.c.id == mail_id).values(
-                is_read=1, updated_at=time.time()))
+        await store.mark_read(name, mail_id)
         return {"ok": True}
 
     @app.post("/api/mail/{mail_id}/accept")
     async def accept(mail_id: int, body: AcceptIn | None = None, name: str = Depends(current)):
-        async with db.begin() as c:
-            row = await own(c, mail_id, name)
-            if row["folder"] == "requests":
-                await c.execute(update(mailbox).where(mailbox.c.id == mail_id).values(
-                    folder="inbox", updated_at=time.time()))
-            if body and body.sender:
-                sender = body.sender.strip().lower()
-                exists = (await c.execute(select(contacts.c.address).where(
-                    and_(contacts.c.owner == name, contacts.c.address == sender)))).first()
-                if not exists:
-                    await c.execute(insert(contacts).values(
-                        owner=name, address=sender, created_at=now_iso()))
+        await store.accept_mail(name, mail_id, body.sender if body else None)
         return {"ok": True}
 
     @app.delete("/api/mail/{mail_id}")
     async def delete_mail(mail_id: int, name: str = Depends(current)):
-        async with db.begin() as c:
-            row = await own(c, mail_id, name)
-            to_unpin = await delete_mailbox_row(c, row)
-        await drop_unpinned(to_unpin)
+        await store.delete_mail(name, mail_id)
         return {"ok": True}
 
     @app.post("/api/mail/{mail_id}/rearchive")
@@ -1042,95 +824,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         d = validate_envelope(body.envelope)
         data = pow.canonical_envelope(d)
         new_chunks = list(dict.fromkeys([*(d.get("chunks") or []), *(d.get("blobs") or [])]))
-        async with db.connect() as c:
-            row = await own(c, mail_id, name)
-            old_parts = [x[0] for x in (await c.execute(
-                select(mail_parts.c.cid).where(mail_parts.c.mailbox_id == mail_id))).all()]
+        await store.get_mail_row(name, mail_id)
         try:
             new_cid = await asyncio.to_thread(ipfs.upload_blob, data)
         except IPFSError as e:
             raise HTTPException(502, f"Could not publish archive copy: {e}")
-        to_unpin: list[str] = []
-        async with db.begin() as c:
-            row = await own(c, mail_id, name)
-            old_cid = row["cid"]
-            await c.execute(update(mailbox).where(mailbox.c.id == mail_id).values(
-                cid=new_cid, size=len(data), updated_at=time.time()))
-            await c.execute(delete(mail_parts).where(mail_parts.c.mailbox_id == mail_id))
-            await db.inc_ref(c, new_cid, 1)
-            for part in new_chunks:
-                await c.execute(insert(mail_parts).values(mailbox_id=mail_id, cid=part))
-                await db.inc_ref(c, part, 1)
-            for part in old_parts:
-                if part not in new_chunks:
-                    if await db.dec_ref(c, part, 1) == 0:
-                        to_unpin.append(part)
-            if await db.dec_ref(c, old_cid, 1) == 0:
-                to_unpin.append(old_cid)
-        await drop_unpinned(to_unpin)
+        try:
+            await store.rearchive_mail(name, mail_id, new_cid, len(data), new_chunks)
+        except Exception:
+            await store.unpin_if_unreferenced(new_cid)
+            raise
         return {"ok": True, "cid": new_cid}
 
     @app.get("/api/sync")
     async def sync_pull(name: str = Depends(current)):
-        async with db.connect() as c:
-            rows = (await c.execute(select(
-                mailbox.c.id, mailbox.c.folder, mailbox.c.cid, mailbox.c.is_read,
-                mailbox.c.deleted, mailbox.c.created_at, mailbox.c.updated_at
-            ).where(mailbox.c.owner == name))).mappings().all()
-        return {"items": [dict(r) for r in rows]}
+        return {"items": await store.sync_rows(name)}
 
     @app.post("/api/sync")
     async def sync_push(body: SyncIn, name: str = Depends(current)):
-        applied = 0
-        to_unpin: list[str] = []
-        async with db.begin() as c:
-            for op in body.ops:
-                row = (await c.execute(select(mailbox).where(and_(
-                    mailbox.c.owner == name, mailbox.c.cid == op.cid)))).mappings().first()
-                if not row or op.updated_at <= float(row["updated_at"]):
-                    continue
-                vals: dict[str, Any] = {"updated_at": op.updated_at}
-                if op.is_read is not None:
-                    vals["is_read"] = int(op.is_read)
-                if op.folder in ("inbox", "requests", "sent") and not row["deleted"]:
-                    vals["folder"] = op.folder
-                if op.deleted and not row["deleted"]:
-                    vals["deleted"] = 1
-                    r = await c.execute(select(mail_parts.c.cid).where(
-                        mail_parts.c.mailbox_id == row["id"]))
-                    parts = [x[0] for x in r.all()]
-                    await c.execute(delete(mail_parts).where(
-                        mail_parts.c.mailbox_id == row["id"]))
-                    to_unpin += await dec_refs_and_collect(c, [row["cid"], *parts])
-                await c.execute(update(mailbox).where(mailbox.c.id == row["id"]).values(**vals))
-                applied += 1
-        await drop_unpinned(to_unpin)
+        ops = [op.model_dump() for op in body.ops]
+        applied = await store.sync_push(name, ops)
         return {"applied": applied}
 
     # ------------------------------------------------------ block / contacts -
     @app.get("/api/blocks")
     async def get_blocks(name: str = Depends(current)):
-        async with db.connect() as c:
-            rows = (await c.execute(select(blocks.c.sender, blocks.c.created_at).where(
-                blocks.c.owner == name).order_by(blocks.c.sender))).mappings().all()
-        return {"items": [dict(r) for r in rows]}
+        return {"items": await store.list_blocks(name)}
 
     @app.post("/api/blocks")
     async def add_block(body: BlockIn, name: str = Depends(current)):
-        sender = body.sender.strip().lower()
-        async with db.begin() as c:
-            exists = (await c.execute(select(blocks.c.sender).where(
-                and_(blocks.c.owner == name, blocks.c.sender == sender)))).first()
-            if not exists:
-                await c.execute(insert(blocks).values(owner=name, sender=sender,
-                                                      created_at=now_iso()))
+        await store.add_block(name, body.sender.strip().lower())
         return {"ok": True}
 
     @app.delete("/api/blocks/{sender:path}")
     async def remove_block(sender: str, name: str = Depends(current)):
-        async with db.begin() as c:
-            await c.execute(delete(blocks).where(
-                and_(blocks.c.owner == name, blocks.c.sender == sender.strip().lower())))
+        await store.remove_block(name, sender.strip().lower())
         return {"ok": True}
 
     # --------------------------------------------------------- server list ---
@@ -1154,34 +882,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, "Invalid server list")
         canonical = json.dumps({k: v for k, v in doc.items() if k != "sig"},
                                sort_keys=True, separators=(",", ":")).encode()
-        async with db.begin() as c:
-            u = await get_user(c, name)
-            if not u or not u["dsa_pub"]:
-                raise HTTPException(404, "No such account on this server")
-            if not ML_DSA_65.verify(u["dsa_pub"], canonical, sig, ctx=SERVER_LIST_CTX):
-                raise HTTPException(400, "Invalid server-list signature")
-            if version <= int(u["server_list_version"] or 0):
-                raise HTTPException(409, "Stale server-list version")
-            old_cid = u["server_list_cid"]
-            try:
-                cid = await asyncio.to_thread(ipfs.upload_blob, raw)
-            except IPFSError as e:
-                raise HTTPException(502, f"Could not publish server list: {e}")
-            await c.execute(update(users).where(users.c.name == name).values(
-                server_list_cid=cid, server_list_version=version))
-            await db.inc_ref(c, cid, 1)
-            to_unpin = []
-            if old_cid and old_cid != cid:
-                if await db.dec_ref(c, old_cid, 1) == 0:
-                    to_unpin.append(old_cid)
-        await drop_unpinned(to_unpin)
+        u = await get_user(name)
+        if not u or not u["dsa_pub"]:
+            raise HTTPException(404, "No such account on this server")
+        if not ML_DSA_65.verify(u["dsa_pub"], canonical, sig, ctx=SERVER_LIST_CTX):
+            raise HTTPException(400, "Invalid server-list signature")
+        if version <= int(u["server_list_version"] or 0):
+            raise HTTPException(409, "Stale server-list version")
+        try:
+            cid = await asyncio.to_thread(ipfs.upload_blob, raw)
+        except IPFSError as e:
+            raise HTTPException(502, f"Could not publish server list: {e}")
+        try:
+            await store.set_server_list(name, cid, version)
+        except Exception:
+            await store.unpin_if_unreferenced(cid)
+            raise
         return {"ok": True, "cid": cid, "version": version}
 
     @app.get("/api/server-list/{name}")
     async def get_server_list(name: str, request: Request):
         await throttle(request, "server-list", 300, 900)
-        async with db.connect() as c:
-            u = await get_user(c, name)
+        u = await get_user(name)
         if not u or not u["server_list_cid"]:
             raise HTTPException(404, "No server list published")
         raw = await fetch_raw_cid(u["server_list_cid"])
@@ -1191,8 +913,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------------------------------------------- registry / prekeys -
     @app.post("/api/registry/proof")
     async def registry_proof(body: RegistryProofIn, name: str = Depends(current)):
-        async with db.connect() as c:
-            u = await get_user(c, name)
+        u = await get_user(name)
         if not u:
             raise HTTPException(404, "No such account")
         if body.key_cid != u["key_cid"]:
@@ -1211,33 +932,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sig = unb64(body.signature, 3309)
         if body.expires < time.time() - 5:
             raise HTTPException(400, "Prekey already expired")
-        async with db.begin() as c:
-            u = await get_user(c, name)
-            address = f"{name}@{settings.domain}"
-            msg = f"qmail-prekey-v1|{address}|{body.key_id}|{body.kem_pub}|{body.expires}".encode()
-            if not u or not u["dsa_pub"] or not ML_DSA_65.verify(u["dsa_pub"], msg, sig, ctx=PREKEY_CTX):
-                raise HTTPException(400, "Invalid prekey signature")
-            await c.execute(delete(prekeys).where(and_(
-                prekeys.c.name == name, prekeys.c.key_id == body.key_id)))
-            await c.execute(insert(prekeys).values(
-                name=name, key_id=body.key_id, kem_pub=kem, signature=sig,
-                expires=body.expires, created_at=time.time()))
-            await c.execute(delete(prekeys).where(and_(
-                prekeys.c.name == name, prekeys.c.expires < time.time())))
+        u = await get_user(name)
+        address = f"{name}@{settings.domain}"
+        msg = f"qmail-prekey-v1|{address}|{body.key_id}|{body.kem_pub}|{body.expires}".encode()
+        if not u or not u["dsa_pub"] or not ML_DSA_65.verify(u["dsa_pub"], msg, sig, ctx=PREKEY_CTX):
+            raise HTTPException(400, "Invalid prekey signature")
+        await store.put_prekey(name, body.key_id, kem, sig, body.expires)
         return {"ok": True}
 
     @app.get("/api/prekeys/{name}")
     async def get_prekeys(name: str, request: Request):
         await throttle(request, "prekeys", 300, 900)
-        async with db.begin() as c:
-            await c.execute(delete(prekeys).where(prekeys.c.expires < time.time()))
-            rows = (await c.execute(select(prekeys).where(prekeys.c.name == name).order_by(
-                prekeys.c.expires.desc()).limit(10))).mappings().all()
+        rows = await store.get_prekeys(name)
         if not rows:
             raise HTTPException(404, "No active prekeys")
-        return {"items": [{"key_id": r["key_id"], "kem_pub": b64(r["kem_pub"]),
-                           "signature": b64(r["signature"]), "expires": r["expires"]}
-                          for r in rows]}
+        return {"items": [{"key_id": p["key_id"], "kem_pub": p["kem_pub"],
+                           "signature": p["signature"], "expires": p["expires"]}
+                          for p in rows]}
 
     # ------------------------------------------------------------ backups ----
     @app.post("/api/admin/backup")

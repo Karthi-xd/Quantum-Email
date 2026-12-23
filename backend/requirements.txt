@@ -4,10 +4,6 @@ httpx==0.29.0
 pydantic==2.14.4
 cryptography==51.0.1
 dilithium-py==1.5.1
-SQLAlchemy[asyncio]==2.1.10
-asyncpg==0.32.0
-aiosqlite==0.22.1
-alembic==1.20.1
 redis==8.2.1
 eth-account==0.14.0
 eth-abi==6.0.0

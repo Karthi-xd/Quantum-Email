@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
 
 
 class ConfigError(RuntimeError):
@@ -23,25 +22,19 @@ INSECURE_SECRETS = {
     "test-secret",
     "e2e-secret",
 }
-INSECURE_DB_PASSWORDS = {
-    "",
-    "qmail",
-    "postgres",
-    "password",
-    "change-me",
-    "changeme",
-    "change-me-to-a-long-random-string",
-}
-
-
 @dataclass(frozen=True)
 class Settings:
     # Kept as the first positional field for backwards compatibility with tests.
-    # When database_url is empty an async SQLite database is opened at db_path
-    # (convenient for tests); production sets QMAIL_DATABASE_URL to PostgreSQL.
+    # This is the local pointer/state path used as a fallback when Redis is not
+    # configured.  It is a tiny JSON document, not a SQL database.
     db_path: str = "qmail.db"
-    database_url: str = ""
     redis_url: str = ""                  # empty = in-process limiter (tests/dev only)
+    # Optional bootstrap/recovery pointers.  The live root CID is stored in
+    # Redis (and the local pointer file); these make it recoverable if both are
+    # lost, or publish it through Kubo/IPNS for public resolution.
+    root_cid: str = ""                   # QMAIL_ROOT_CID: pinned root document CID fallback
+    ipns_key: str = ""                   # Kubo IPNS key name to publish the root under
+    ipns_name: str = ""                  # IPNS name to resolve when no local pointer exists
     session_ttl: int = 43200             # seconds from login, not extended by use
     domain: str = "localhost:8000"       # the part after @ in addresses on this server
     web_dir: str = ""                    # built frontend to serve
@@ -92,8 +85,6 @@ class Settings:
     registry_chain_id: int = 11155111
     registry_signer_key: str = ""        # Ethereum private key of this server
     # --- startup ---
-    auto_create_schema: bool = True      # production uses `alembic upgrade head`
-    allow_legacy_tests: bool = True
 
     def validate(self) -> None:
         env = (self.environment or "").strip().lower()
@@ -110,25 +101,6 @@ class Settings:
                 "Refusing to start in production with a missing or default "
                 "QMAIL_SERVER_SECRET (use at least 32 random characters)")
 
-        database_url = (self.database_url or "").strip()
-        if not database_url:
-            raise ConfigError(
-                "Refusing to start in production without QMAIL_DATABASE_URL "
-                "and a non-default database password")
-        parsed = None
-        try:
-            parsed = urlsplit(database_url)
-            password = unquote(parsed.password or "")
-        except Exception:
-            password = ""
-        if (parsed is None or not parsed.scheme.startswith("postgresql")
-                or parsed.username is None
-                or password.lower() in INSECURE_DB_PASSWORDS
-                or "change-me" in password.lower() or "replace" in password.lower()):
-            raise ConfigError(
-                "Refusing to start in production with a missing or default "
-                "database password in QMAIL_DATABASE_URL")
-
         cluster_secret = (self.cluster_secret or "").strip()
         if (cluster_secret.lower() in INSECURE_SECRETS
                 or "replace" in cluster_secret.lower()
@@ -143,8 +115,10 @@ def load_settings() -> Settings:
     db_path = os.environ.get("QMAIL_DB_PATH", os.path.join(here, "qmail.db"))
     settings = Settings(
         db_path=db_path,
-        database_url=os.environ.get("QMAIL_DATABASE_URL", ""),
         redis_url=os.environ.get("QMAIL_REDIS_URL", ""),
+        root_cid=os.environ.get("QMAIL_ROOT_CID", "").strip(),
+        ipns_key=os.environ.get("QMAIL_IPNS_KEY", "").strip(),
+        ipns_name=os.environ.get("QMAIL_IPNS_NAME", "").strip(),
         session_ttl=int(os.environ.get("QMAIL_SESSION_TTL", "43200")),
         domain=os.environ.get("QMAIL_DOMAIN", "localhost:8000").strip().lower(),
         web_dir=os.environ.get("QMAIL_WEB_DIR", os.path.join(os.path.dirname(here), "frontend", "dist")),
@@ -192,7 +166,6 @@ def load_settings() -> Settings:
         registry_contract=os.environ.get("QMAIL_REGISTRY_CONTRACT", ""),
         registry_chain_id=int(os.environ.get("QMAIL_REGISTRY_CHAIN_ID", "11155111")),
         registry_signer_key=os.environ.get("QMAIL_REGISTRY_SIGNER_KEY", ""),
-        auto_create_schema=os.environ.get("QMAIL_AUTO_CREATE_SCHEMA", "1") == "1",
     )
     settings.validate()
     return settings

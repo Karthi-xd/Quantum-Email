@@ -141,6 +141,22 @@ class IPFSClient:
         self._cache: OrderedDict[str, PublicKeys] = OrderedDict()
         self._lock = threading.Lock()
         self.cache_dir = s.ipfs_cache or s.db_path + ".blocks"
+        if s.ipfs_provider == "mock":
+            # Test-only mock: survive process/app restarts by persisting blocks
+            # under the same cache directory used by the real providers.
+            try:
+                os.makedirs(self.cache_dir, exist_ok=True)
+                for name in os.listdir(self.cache_dir):
+                    if not is_valid_cid(name):
+                        continue
+                    try:
+                        data = open(os.path.join(self.cache_dir, name), "rb").read()
+                    except OSError:
+                        continue
+                    if verify_cid(name, data):
+                        self._mock[name] = data
+            except OSError:
+                pass
 
     def _path(self, cid: str) -> str:
         return os.path.join(self.cache_dir, cid)
@@ -164,6 +180,10 @@ class IPFSClient:
     def kubo_apis(self) -> list[str]:
         return [x.strip().rstrip("/") for x in self.s.kubo_api.split(",") if x.strip()]
 
+    @property
+    def pinata_jwts(self) -> list[str]:
+        return [x.strip() for x in self.s.pinata_jwt.split(",") if x.strip()]
+
     def _cluster_pin(self, cid: str) -> None:
         if not self.s.cluster_api:
             return
@@ -181,31 +201,48 @@ class IPFSClient:
         try:
             if p == "mock":
                 self._mock[local] = data
+                self._save_cache(local, data)
                 return local
             if p == "pinata":
-                if not self.s.pinata_jwt:
+                jwts = self.pinata_jwts
+                if not jwts:
                     raise IPFSError("QMAIL_PINATA_JWT is not set")
-                r = httpx.post(
-                    "https://uploads.pinata.cloud/v3/files",
-                    headers={"Authorization": f"Bearer {self.s.pinata_jwt}"},
-                    data={"network": "public", "cid_version": "v0"},
-                    files={"file": ("qmail.json", data, "application/json")},
-                    timeout=self.s.ipfs_timeout)
-                r.raise_for_status()
-                remote = (r.json().get("data") or {}).get("cid")
+                errors: list[str] = []
+                pinned = 0
+                for jwt in jwts:
+                    try:
+                        r = httpx.post(
+                            "https://uploads.pinata.cloud/v3/files",
+                            headers={"Authorization": f"Bearer {jwt}"},
+                            data={"network": "public", "cid_version": "v0"},
+                            files={"file": ("qmail.json", data, "application/json")},
+                            timeout=self.s.ipfs_timeout)
+                        r.raise_for_status()
+                        got = (r.json().get("data") or {}).get("cid")
+                        if got and got != local:
+                            raise IPFSError(f"provider returned CID {got}, expected {local}")
+                        pinned += 1
+                    except Exception as e:
+                        errors.append(str(e))
+                if pinned == 0:
+                    raise IPFSError("all Pinata uploads failed: " + "; ".join(errors))
+                remote = local
             elif p == "kubo":
-                remote = None
+                remote = local
                 errors = []
+                pinned = 0
                 for api in self.kubo_apis or [self.s.kubo_api.rstrip("/")]:
                     try:
                         r = httpx.post(f"{api}/api/v0/add", params={"cid-version": 0, "pin": "true"},
                                        files={"file": ("qmail.json", data)}, timeout=self.s.ipfs_timeout)
                         r.raise_for_status()
-                        remote = r.json().get("Hash")
-                        break
+                        got = r.json().get("Hash")
+                        if got and got != local:
+                            raise IPFSError(f"{api} returned CID {got}, expected {local}")
+                        pinned += 1
                     except Exception as e:
                         errors.append(f"{api}: {e}")
-                if remote is None:
+                if pinned == 0:
                     raise IPFSError("all Kubo nodes failed: " + "; ".join(errors))
                 self._cluster_pin(local)
             else:
@@ -247,10 +284,13 @@ class IPFSClient:
                 if errors and len(errors) == len(self.kubo_apis or [self.s.kubo_api.rstrip("/")]):
                     raise IPFSError("unpin failed on all Kubo nodes: " + "; ".join(errors))
             elif p == "pinata":
-                if self.s.pinata_jwt:
-                    httpx.delete(f"https://api.pinata.cloud/pinning/unpin/{cid}",
-                                 headers={"Authorization": f"Bearer {self.s.pinata_jwt}"},
-                                 timeout=self.s.ipfs_timeout)
+                for jwt in self.pinata_jwts:
+                    try:
+                        httpx.delete(f"https://api.pinata.cloud/pinning/unpin/{cid}",
+                                     headers={"Authorization": f"Bearer {jwt}"},
+                                     timeout=self.s.ipfs_timeout)
+                    except Exception:
+                        pass
         except Exception as e:
             raise IPFSError(f"unpin failed: {e}") from e
 
